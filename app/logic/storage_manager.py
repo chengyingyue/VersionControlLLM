@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import uuid
 import shutil
 import logging
@@ -64,8 +65,50 @@ class StorageManager:
             logging.error(f"Error parsing metadata for {conversation_id}: {e}")
             return None
 
+    def get_model_meta(self, conversation_id: str) -> Dict[str, Any]:
+        """
+        读取该对话绑定的模型配置（存放在 Frontmatter 中）。
+        返回 {"model_id": str|None, "thinking": bool}
+        """
+        meta = self.get_metadata(conversation_id) or {}
+        raw_thinking = str(meta.get("thinking", "")).strip().lower()
+        return {
+            "model_id": meta.get("model_id") or None,
+            "thinking": raw_thinking in ("true", "1", "yes"),
+        }
+
+    def set_model_meta(self, conversation_id: str, model_id: str, thinking: bool):
+        """
+        写入该对话的模型配置到 Frontmatter，实现“每个对话各自记住所用模型”。
+        只改动 Frontmatter，不触碰正文。
+        """
+        path = self._get_file_path(conversation_id)
+        if not os.path.exists(path):
+            raise ValueError("Conversation not found")
+
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        if not content.startswith("---"):
+            raise ValueError("Conversation has no frontmatter")
+
+        parts = content.split("---", 2)
+        if len(parts) < 3:
+            raise ValueError("Conversation has broken frontmatter")
+
+        meta_lines = [l for l in parts[1].strip("\n").split("\n") if l.strip()]
+        meta_lines = [l for l in meta_lines if not re.match(r"^\s*(model_id|thinking)\s*:", l)]
+        meta_lines.append(f"model_id: {model_id}")
+        meta_lines.append(f"thinking: {'true' if thinking else 'false'}")
+
+        new_content = "---\n" + "\n".join(meta_lines) + "\n---" + parts[2]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(new_content)
+
+        self._update_timestamp(conversation_id)
+
     def get_messages(self, conversation_id: str) -> List[Dict[str, str]]:
-        """从文件解析消息列表"""
+        """从文件解析消息列表（含被注释包裹的思考过程）"""
         path = self._get_file_path(conversation_id)
         if not os.path.exists(path):
             return []
@@ -81,16 +124,38 @@ class StorageManager:
             body = content
 
         # 匹配 # Message X (Role)
-        # 支持格式: # Message 0 (System) 或 # Message 1 (User)
         pattern = r"# Message \d+ \((.*?)\)\n(.*?)(?=\n# Message \d+ \(|\Z)"
         matches = re.finditer(pattern, body, re.DOTALL)
-        
+
         messages = []
         for match in matches:
             role = match.group(1).lower()
-            text = match.group(2).strip()
-            messages.append({"role": role, "content": text})
-            
+            text = match.group(2)
+
+            # 抽出 <!--reasoning ...--> 里的思考过程，正文不含该段
+            reasoning = ""
+            rm = re.search(r"<!--\s*reasoning\s*\n(.*?)\n\s*-->", text, re.DOTALL)
+            if rm:
+                reasoning = rm.group(1).strip()
+                text = text[:rm.start()] + text[rm.end():]
+
+            # 抽出 <!--meta {...}--> 里的调用信息（模型 / token / 耗时）
+            msg_meta = {}
+            mm = re.search(r"<!--\s*meta\s*\n(.*?)\n\s*-->", text, re.DOTALL)
+            if mm:
+                try:
+                    msg_meta = json.loads(mm.group(1).strip())
+                except Exception:
+                    msg_meta = {}
+                text = text[:mm.start()] + text[mm.end():]
+
+            messages.append({
+                "role": role,
+                "content": text.strip(),
+                "reasoning": reasoning,
+                "meta": msg_meta,
+            })
+
         return messages
 
     def create_conversation(self, name: str, system_prompt: str = "You are a helpful AI assistant.") -> str:
@@ -113,16 +178,37 @@ updated_at: {now}
         
         return conv_id
 
-    def append_message(self, conversation_id: str, role: str, text: str):
-        """向对话追加一条消息"""
+    def append_message(self, conversation_id: str, role: str, text: str, reasoning: str = "",
+                       meta: Optional[Dict[str, Any]] = None):
+        """
+        向对话追加一条消息。
+
+        :param reasoning: 思考过程。非空时以 `<!--reasoning ...-->` 注释块写在该消息正文之前，
+                          既不污染 Markdown 渲染与导出可读性，也能被 get_messages 还原。
+        :param meta: 本次调用的信息（模型、token 用量、耗时）。以 `<!--meta {...}-->` 注释块存，
+                     同样不污染渲染与导出。
+        """
         path = self._get_file_path(conversation_id)
         messages = self.get_messages(conversation_id)
         next_index = len(messages)
         
         # 转换 role 首字母大写用于标题
         display_role = role.capitalize()
-        
-        new_block = f"\n# Message {next_index} ({display_role})\n{text}\n"
+
+        block = ""
+        if meta:
+            try:
+                safe_meta = json.dumps(meta, ensure_ascii=False).replace("-->", "--&gt;")
+                block += f"\n<!--meta\n{safe_meta}\n-->"
+            except Exception as e:
+                logging.error(f"序列化消息 meta 失败: {e}")
+
+        if reasoning:
+            # 注释块内不允许出现 -->，否则会提前闭合
+            safe_reasoning = reasoning.replace("-->", "--&gt;")
+            block += f"\n<!--reasoning\n{safe_reasoning}\n-->"
+
+        new_block = f"\n# Message {next_index} ({display_role})\n{block}\n{text}\n"
         
         with open(path, "a", encoding="utf-8") as f:
             f.write(new_block)
@@ -142,8 +228,14 @@ updated_at: {now}
         with open(old_path, "r", encoding="utf-8") as f:
             content = f.read()
             
-        # 替换 Frontmatter 中的 ID 和 Name
+        # 替换 Frontmatter 中的 ID 和 Name，同时保留原对话绑定的模型
         now = datetime.now().isoformat()
+        model_meta = self.get_model_meta(conversation_id)
+        extra_meta = ""
+        if model_meta.get("model_id"):
+            extra_meta += f"model_id: {model_meta['model_id']}\n"
+            extra_meta += f"thinking: {'true' if model_meta['thinking'] else 'false'}\n"
+
         parts = content.split("---", 2)
         if len(parts) >= 3:
             # 重新构建元数据部分
@@ -152,7 +244,7 @@ id: {new_id}
 name: {new_name}
 created_at: {now}
 updated_at: {now}
----"""
+{extra_meta}---"""
             new_content = new_meta + parts[2]
         else:
             # 如果没有 Frontmatter (异常情况)，则创建
@@ -161,7 +253,7 @@ id: {new_id}
 name: {new_name}
 created_at: {now}
 updated_at: {now}
----
+{extra_meta}---
 {content}"""
 
         with open(new_path, "w", encoding="utf-8") as f:

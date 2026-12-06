@@ -8,3 +8,10 @@ data/conversations/
 app/core/log/
 .draft/
 data/
+
+# 本地项目数据与临时调试产物，不进仓库
+.workbuddy/
+a.md
+prompt.md
+output_*.md
+simple_test.py

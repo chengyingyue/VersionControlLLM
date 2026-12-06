@@ -11,6 +11,8 @@ class LoginRequest(BaseModel):
 class ChatRequest(BaseModel):
     conversation_id: str
     message: str
+    model_id: Optional[str] = None
+    thinking_mode: Optional[bool] = None
 
 class CreateConversationRequest(BaseModel):
     name: str
@@ -21,6 +23,8 @@ class RewriteRequest(BaseModel):
     index: int  # 要回退到的消息索引
     new_content: str
     role: str = "user"
+    model_id: Optional[str] = None
+    thinking_mode: Optional[bool] = None
 
 class ForkRequest(BaseModel):
     conversation_id: str
@@ -40,6 +44,11 @@ class RollbackRequest(BaseModel):
 
 class UpdateConversationContentRequest(BaseModel):
     content: str
+
+class ConversationModelRequest(BaseModel):
+    """切换对话所用的大模型与思考模式"""
+    model_id: str
+    thinking: bool = False
 
 class ConversationNodeResponse(BaseModel):
     id: str

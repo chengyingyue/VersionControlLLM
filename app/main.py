@@ -1,9 +1,11 @@
 import os
+import re
 import json
+import time
 import logging
 import sys
 import asyncio
-from typing import AsyncGenerator, List, Dict, Any, Set
+from typing import AsyncGenerator, List, Dict, Any, Set, Optional
 
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,7 +19,8 @@ from app.models.schema import (
     ChatRequest, RewriteRequest, ForkRequest, 
     RollbackRequest, CreateConversationRequest,
     RenameRequest, UpdateSystemPromptRequest,
-    LoginRequest, UpdateConversationContentRequest
+    LoginRequest, UpdateConversationContentRequest,
+    ConversationModelRequest
 )
 
 # 配置日志
@@ -170,20 +173,60 @@ async def create_conversation(request: CreateConversationRequest, storage: Stora
 
 @app.get("/api/conversations/{conversation_id}")
 async def get_history(conversation_id: str, storage: StorageManager = Depends(get_storage)):
-    """获取指定对话的历史消息"""
+    """获取指定对话的历史消息，并附带该对话绑定的模型配置"""
     messages = storage.get_messages(conversation_id)
-    if not messages:
-        metadata = storage.get_metadata(conversation_id)
-        if not metadata:
-            raise HTTPException(status_code=404, detail="Conversation not found")
-    return {"messages": messages}
+    metadata = storage.get_metadata(conversation_id)
+    if not messages and not metadata:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    model_meta = storage.get_model_meta(conversation_id)
+    return {
+        "messages": messages,
+        "model_id": model_meta.get("model_id"),
+        "thinking": model_meta.get("thinking", False),
+    }
+
+# --- 模型列表与对话级模型设置 ---
+
+@app.get("/api/models")
+async def list_models():
+    """获取所有可用模型（本地配置 + WorkBuddy models.json）"""
+    return {
+        "models": llm_client.list_models(),
+        "default_model_id": llm_client.default_model_id,
+    }
+
+@app.post("/api/models/reload")
+async def reload_models():
+    """重新扫描模型配置，新增模型后无需重启服务"""
+    models = llm_client.reload_models()
+    return {"models": models, "default_model_id": llm_client.default_model_id}
+
+@app.put("/api/conversations/{conversation_id}/model")
+async def set_conversation_model(
+    conversation_id: str,
+    request_body: ConversationModelRequest,
+    storage: StorageManager = Depends(get_storage),
+):
+    """切换指定对话使用的大模型 / 思考模式（写入 Frontmatter，持久生效）"""
+    if request_body.model_id not in llm_client.models:
+        raise HTTPException(status_code=400, detail=f"Unknown model: {request_body.model_id}")
+    try:
+        storage.set_model_meta(conversation_id, request_body.model_id, bool(request_body.thinking))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return {
+        "message": "Success",
+        "model_id": request_body.model_id,
+        "thinking": bool(request_body.thinking),
+    }
 
 @app.get("/api/conversations/{conversation_id}/export")
 async def export_conversation(conversation_id: str, storage: StorageManager = Depends(get_storage)):
-    """导出对话的原始 Markdown 内容"""
+    """导出对话的原始 Markdown 内容（去掉内部 meta 注释，保持可读）"""
     content = storage.get_raw_markdown(conversation_id)
     if not content:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    content = re.sub(r"\n?<!--\s*meta\s*\n.*?\n\s*-->\n?", "\n", content, flags=re.DOTALL)
     return PlainTextResponse(content)
 
 @app.post("/api/conversations/rename")
@@ -229,49 +272,151 @@ async def stop_chat(conversation_id: str, user_id: str = Depends(get_current_use
         return {"message": "Stop signal sent"}
     return {"message": "No active task found"}
 
+def _resolve_model_options(storage: StorageManager, conversation_id: str,
+                           model_id: Optional[str], thinking: Optional[bool]):
+    """
+    决定本次生成用哪个模型、是否开思考。
+    优先级：请求参数 > 对话 Frontmatter 里保存的设置 > 全局默认模型。
+    """
+    stored = storage.get_model_meta(conversation_id)
+    final_model_id = model_id or stored.get("model_id") or llm_client.default_model_id
+    if final_model_id not in llm_client.models:
+        final_model_id = llm_client.default_model_id
+    final_thinking = stored.get("thinking", False) if thinking is None else bool(thinking)
+    return final_model_id, final_thinking
+
+
+def _to_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """喂给上游前裁掉本地附加字段（如 reasoning），只保留 role/content。"""
+    return [{"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages]
+
+
+async def _call_llm(messages, model_id: str, thinking: bool):
+    """
+    统一调用入口。兼容测试里替换的 Mock 客户端（其签名不接受 model_id/thinking）。
+    """
+    payload = _to_api_messages(messages)
+    try:
+        return await llm_client.chat_completion(
+            payload, stream=True, model_id=model_id, thinking=thinking
+        )
+    except TypeError:
+        return await llm_client.chat_completion(payload, stream=True)
+
+
+def _normalize_chunk(chunk):
+    """把流式分片归一化为 (type, text)。兼容返回纯字符串的 Mock 客户端。"""
+    if isinstance(chunk, dict):
+        return chunk.get("type", "content"), chunk.get("text", "") or ""
+    if chunk:
+        return "content", str(chunk)
+    return None, ""
+
+
+def _build_call_meta(model_id: str, usage: Dict[str, Any], thinking: bool, elapsed: float) -> Dict[str, Any]:
+    """汇总这次调用的元信息，随消息一起落盘，前端据此显示模型与用量。"""
+    m = llm_client.models.get(model_id) or {}
+    usage = usage or {}
+    return {
+        "model_id": model_id,
+        "model_name": m.get("name") or model_id,
+        "thinking": bool(thinking),
+        "elapsed": round(elapsed, 1),
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "total_tokens": usage.get("total_tokens"),
+        "reasoning_tokens": usage.get("reasoning_tokens"),
+        "estimated": bool(usage.get("estimated")),
+    }
+
+
+def _sse(payload: Dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+async def _stream_chat(conversation_id: str, messages: List[Dict[str, Any]],
+                       model_id: str, thinking: bool, task_key: str,
+                       storage: StorageManager) -> AsyncGenerator[str, None]:
+    """
+    调用模型并流式推给前端，结束时把正文、思考过程与调用信息（模型/token/耗时）一并落盘。
+    """
+    start = time.time()
+    full_response = ""
+    full_reasoning = ""
+    usage_info: Dict[str, Any] = {}
+
+    try:
+        llm_stream = await _call_llm(messages, model_id, thinking)
+        async for chunk in llm_stream:
+            if stop_events[task_key].is_set():
+                logging.info(f"Generation stopped by user for {task_key}")
+                yield _sse({"type": "stopped", "content": full_response})
+                break
+
+            # 用量分片：独立事件，不进正文
+            if isinstance(chunk, dict) and chunk.get("type") == "usage":
+                usage_info = dict(chunk.get("usage") or {})
+                continue
+
+            ctype, text = _normalize_chunk(chunk)
+            if not text:
+                continue
+            if ctype == "reasoning":
+                # 思考过程单独推送，前端折叠展示，不计入正文
+                full_reasoning += text
+                yield _sse({"type": "reasoning", "content": text})
+            else:
+                full_response += text
+                yield _sse({"type": "delta", "content": text})
+
+        # 上游（或 Mock）没给用量时按字符估算，标注 estimated
+        if not usage_info:
+            usage_info = llm_client._estimate_usage(messages, full_response, full_reasoning)
+        elif usage_info.get("total_tokens") is None:
+            usage_info["estimated"] = True
+
+        meta = _build_call_meta(model_id, usage_info, thinking, time.time() - start)
+        stopped = stop_events[task_key].is_set()
+
+        final_text = full_response if not stopped else full_response + " [Stopped]"
+        storage.append_message(conversation_id, "assistant", final_text,
+                               reasoning=full_reasoning, meta=meta)
+
+        if not stopped:
+            yield _sse({"type": "complete", "model_id": model_id, "meta": meta})
+        else:
+            yield _sse({"type": "usage", "meta": meta})
+
+    except Exception as e:
+        logging.error(f"Chat error: {e}")
+        yield _sse({"type": "error", "message": str(e)})
+    finally:
+        if task_key in stop_events:
+            del stop_events[task_key]
+
+
 @app.post("/api/chat")
 async def chat(request: ChatRequest, user_id: str = Depends(get_current_user), storage: StorageManager = Depends(get_storage)):
     """向对话追加消息并流式生成回复"""
     messages = storage.get_messages(request.conversation_id)
     if not messages:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    
+
+    model_id, thinking = _resolve_model_options(
+        storage, request.conversation_id, request.model_id, request.thinking_mode
+    )
+
     storage.append_message(request.conversation_id, "user", request.message)
     updated_messages = storage.get_messages(request.conversation_id)
-    
+
     task_key = f"{user_id}_{request.conversation_id}"
     stop_events[task_key] = asyncio.Event()
 
-    async def generate_stream():
-        full_response = ""
-        try:
-            llm_stream = await llm_client.chat_completion(updated_messages, stream=True)
-            async for chunk in llm_stream:
-                # 检查是否收到停止信号
-                if stop_events[task_key].is_set():
-                    logging.info(f"Generation stopped by user for {task_key}")
-                    yield f"data: {json.dumps({'type': 'stopped', 'content': full_response})}\n\n"
-                    break
-                
-                if chunk:
-                    full_response += chunk
-                    yield f"data: {json.dumps({'type': 'delta', 'content': chunk})}\n\n"
-            
-            if not stop_events[task_key].is_set():
-                storage.append_message(request.conversation_id, "assistant", full_response)
-                yield f"data: {json.dumps({'type': 'complete'})}\n\n"
-            else:
-                # 如果是停止的，也将部分结果存入，或者按需处理
-                storage.append_message(request.conversation_id, "assistant", full_response + " [Stopped]")
-            
-        except Exception as e:
-            logging.error(f"Chat error: {e}")
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
-        finally:
-            if task_key in stop_events:
-                del stop_events[task_key]
-
-    return StreamingResponse(generate_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        _stream_chat(request.conversation_id, updated_messages, model_id, thinking,
+                     task_key, storage),
+        media_type="text/event-stream",
+    )
 
 @app.post("/api/fork")
 async def fork(request: ForkRequest, storage: StorageManager = Depends(get_storage)):
@@ -298,33 +443,18 @@ async def rewrite(request: RewriteRequest, user_id: str = Depends(get_current_us
     storage.append_message(request.conversation_id, request.role, request.new_content)
     updated_messages = storage.get_messages(request.conversation_id)
     
+    model_id, thinking = _resolve_model_options(
+        storage, request.conversation_id, request.model_id, request.thinking_mode
+    )
+
     task_key = f"{user_id}_{request.conversation_id}"
     stop_events[task_key] = asyncio.Event()
 
-    async def generate_stream():
-        full_response = ""
-        try:
-            llm_stream = await llm_client.chat_completion(updated_messages, stream=True)
-            async for chunk in llm_stream:
-                if stop_events[task_key].is_set():
-                    yield f"data: {json.dumps({'type': 'stopped', 'content': full_response})}\n\n"
-                    break
-                if chunk:
-                    full_response += chunk
-                    yield f"data: {json.dumps({'type': 'delta', 'content': chunk})}\n\n"
-            
-            if not stop_events[task_key].is_set():
-                storage.append_message(request.conversation_id, "assistant", full_response)
-                yield f"data: {json.dumps({'type': 'complete'})}\n\n"
-            else:
-                storage.append_message(request.conversation_id, "assistant", full_response + " [Stopped]")
-        except Exception as e:
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
-        finally:
-            if task_key in stop_events:
-                del stop_events[task_key]
-
-    return StreamingResponse(generate_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        _stream_chat(request.conversation_id, updated_messages, model_id, thinking,
+                     task_key, storage),
+        media_type="text/event-stream",
+    )
 
 if __name__ == "__main__":
     import uvicorn
